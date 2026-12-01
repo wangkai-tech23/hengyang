@@ -1,0 +1,82 @@
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <vector>
+
+// Factorized replay of one full-clique max-GraphSAGE layer.
+// The embedding cached for a node is determined by its last written feature
+// and the maximum at the most recent graph update.
+extern "C" void gate_chunk(
+    const float* fused, const float* payload, const float* dt,
+    const std::int64_t* ids, std::int64_t frames, int nodes, int width,
+    const float* payload_threshold, const float* time_threshold,
+    float alpha, int warmup, int gate, bool update_risk_ema, bool incremental,
+    float* neighbor_out, float* self_out, std::uint8_t* reused,
+    std::int64_t* scan_count, std::int64_t processed, float* state, float* peak,
+    float* ema_payload, float* ema_dt, std::uint8_t* seen) {
+    const bool gate_payload = (gate & 1) != 0;
+    const bool gate_time = (gate & 2) != 0;
+    *scan_count = 0;
+    for (std::int64_t i = 0; i < frames; ++i) {
+        const auto node = ids[i];
+        const float* next = fused + i * width;
+        const float* p = payload + i * width;
+        float* current = state + node * width;
+        float* ema = ema_payload + node * width;
+        const bool in_warmup = processed + i < warmup;
+        bool safe = gate != 0 && !in_warmup;
+        if (safe && gate_payload) {
+            float sum = 0.0f;
+            for (int c = 0; c < width; ++c) {
+                const float diff = p[c] - ema[c];
+                sum += diff * diff;
+            }
+            safe = std::sqrt(sum) < payload_threshold[node];
+        }
+        if (safe && gate_time) {
+            safe = std::abs(dt[i] - ema_dt[node]) < time_threshold[node];
+        }
+        if (gate != 0 && (safe || in_warmup || update_risk_ema)) {
+            if (in_warmup && !seen[node]) {
+                std::copy_n(p, width, ema);
+                ema_dt[node] = dt[i];
+            } else {
+                for (int c = 0; c < width; ++c) {
+                    ema[c] = (1.0f - alpha) * ema[c] + alpha * p[c];
+                }
+                ema_dt[node] = (1.0f - alpha) * ema_dt[node] + alpha * dt[i];
+            }
+        }
+        seen[node] = 1;
+        if (!safe) {
+            bool scan = !incremental;
+            if (incremental) {
+                for (int c = 0; c < width; ++c) {
+                    if (current[c] == peak[c] && next[c] < peak[c]) {
+                        scan = true;
+                        break;
+                    }
+                }
+            }
+            std::copy_n(next, width, current);
+            if (scan) {
+                ++*scan_count;
+                std::fill(peak, peak + width, -std::numeric_limits<float>::infinity());
+                for (int n = 0; n < nodes; ++n) {
+                    const float* row = state + n * width;
+                    for (int c = 0; c < width; ++c) {
+                        peak[c] = std::max(peak[c], row[c]);
+                    }
+                }
+            } else {
+                for (int c = 0; c < width; ++c) {
+                    peak[c] = std::max(peak[c], next[c]);
+                }
+            }
+        }
+        std::copy_n(peak, width, neighbor_out + i * width);
+        std::copy_n(current, width, self_out + i * width);
+        reused[i] = safe;
+    }
+}
